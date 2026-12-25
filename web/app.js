@@ -3,9 +3,9 @@
 const $=id=>document.getElementById(id), pct=x=>(100*x).toFixed(1)+'%', fix=(x,n=2)=>x.toFixed(n);
 const F=D.final, L=D.linear, P=D.policy, M=D.models, E=D.eda;
 const pages=[
- ['Overview','Review performance','Held-out test • 114 records','Logistic regression · All 30 measurements · Decision threshold '+fix(P.threshold),overview],
+ ['Overview','Review performance','Held-out test • 114 records',P.name+' · All 30 measurements · Decision threshold '+fix(P.threshold),overview],
  ['Threshold lab','Explore the decision threshold','Validation • 114 records','Move the cutoff to compare missed cases, workload and false alarms.',lab],
- ['Models','Model comparison','Validation • 114 records','Five supervised methods, one weighting variant and a majority baseline.',models],
+ ['Models','Model comparison','Validation • 114 records',Object.keys(M).length+' candidate models evaluated on validation and 5-fold cross-validation.',models],
  ['Data explorer','Inside the dataset','Training analysis • 341 records','Wisconsin Diagnostic Breast Cancer dataset · UCI Machine Learning Repository',data],
  ['Simulator','Simulate a review decision','Offline • Synthetic inputs','Adjust a synthetic feature profile to see how the locked logistic model scores it.',simulator]
 ];
@@ -80,7 +80,7 @@ function overview(){
  ${metrics([['Accuracy',pct(F.accuracy)],['Precision',pct(F.precision)],['F1-score',pct(F.f1)]])}</section>
  <section class="card"><div class="row"><h2>Confusion matrix</h2><span class="tag">${F.flags} priority flags</span></div>
  ${matrix(F)}<p>Columns show the model’s decision. Both queues still receive human review.</p></section></div>
- <div class="note"><b>Recall fell below the ${pct(D.floor)} validation goal.</b> The test set contained ${F.fn} missed cases and ${F.fp} false alarms. The cutoff stayed fixed for this evaluation.</div>
+ <div class="note"${F.recall>=D.floor?' style="background:#e4f5ed;border-color:#b9dfd1;color:#106256"':''}><b>Recall ${F.recall>=D.floor?'met':'fell below'} the ${pct(D.floor)} validation goal.</b> The test set contained ${F.fn} missed cases and ${F.fp} false alarms. The cutoff stayed fixed for this evaluation.</div>
  <div class="grid"><section class="card"><div class="row"><h2>What drives the score?</h2><button class="textBtn" id="try">Try simulator →</button></div>
  <p>Largest standardized logistic coefficients</p>${bars(L.features,L.coef,6)}
  <small>Positive coefficients increase the score when other inputs stay fixed. Correlated measurements can share influence.</small></section>
@@ -90,7 +90,7 @@ function overview(){
  function curve(k){
   const roc=k==='roc',prev=(F.tp+F.fn)/(F.tp+F.fn+F.tn+F.fp);
   $('roc').classList.toggle('active',roc);$('pr').classList.toggle('active',!roc);
-  $('curve').innerHTML='<p class="pad">'+(roc?'ROC-AUC &nbsp; <b>'+fix(F.roc,4)+'</b>':'PR-AUC &nbsp; <b>'+fix(F.pr_auc,4)+'</b> &nbsp; AP &nbsp; <b>'+fix(F.ap,4)+'</b>')+'</p>'+
+  $('curve').innerHTML='<p class="pad">'+(roc?'ROC-AUC &nbsp; <b>'+fix(F.roc,4)+'</b>':'PR-AUC &nbsp; <b>'+fix(F.pr_auc,4)+'</b> &nbsp; AP &nbsp; <b>'+fix(F.ap,4)+'</b>')+' &nbsp; Brier &nbsp; <b>'+fix(F.brier,4)+'</b> &nbsp; MCC &nbsp; <b>'+fix(F.mcc,4)+'</b></p>'+
    plot([[roc?[[0,0],[1,1]]:[[0,prev],[1,prev]],'#92aca7',true],[D.curves[k],'#087467']],
    roc?'False positive rate':'Recall',roc?'True positive rate':'Precision',null,
    [[roc?1-F.specificity:F.recall,roc?F.recall:F.precision,'#d06c38']])+
@@ -129,17 +129,17 @@ function lab(){
  $('wide').onclick=()=>{$('threshold').value=10;update()};$('compare').onclick=()=>activate(2);update();
 }
 function models(){
- const rows=names.map(n=>{let m=M[n],r=m.grid[49];return [n,...['accuracy','precision','recall','f1'].map(k=>pct(r[k])),r.fp,r.fn,fix(m.roc,4),fix(m.pr_auc,4),fix(m.ap,4)]});
+ const rows=names.map(n=>{let m=M[n],r=m.grid[49];return [n,...['accuracy','precision','recall','f1'].map(k=>pct(r[k])),fix(r.mcc,4),r.fp,r.fn,fix(m.roc,4),fix(m.pr_auc,4),fix(m.ap,4),fix(m.brier,4)]});
  $('page').innerHTML=`<div class="stack"><section class="card"><div class="row"><h2>Common cutoff · 0.50</h2><button id="goLab" class="textBtn">Explore thresholds →</button></div>
- ${table(['Model','Accuracy','Precision','Recall','F1','FP','FN','ROC-AUC','PR-AUC','AP'],rows,i=>names[i]===P.name)}
- <p>The highlighted model was selected after threshold search. AP uses recall-weighted steps. Trapezoidal PR-AUC can overstate performance for tied scores, especially the majority rule.</p></section>
+ ${table(['Model','Accuracy','Precision','Recall','F1','MCC','FP','FN','ROC-AUC','PR-AUC','AP','Brier'],rows,i=>names[i]===P.name)}
+ <p>The highlighted model was selected after threshold search across validation and 5-fold out-of-fold predictions. Lower Brier score indicates better probability calibration. AP uses recall-weighted steps; trapezoidal PR-AUC can overstate performance for tied scores.</p></section>
  <div class="grid"><section class="card"><h2>Training and inference</h2><p>Median milliseconds per fit and per 114-row batch</p>
  ${table(['Model','Fit (ms)','Batch (ms)'],names.map(n=>[n,fix(M[n].fit_ms,3),fix(M[n].batch_ms,3)]))}
  <p>Three refits and 15 prediction runs. Cross-validation time is excluded. Timings vary across devices.</p></section>
- <section class="card"><h2>Why this policy?</h2><p>We required at least ${pct(D.floor)} validation recall, then minimized weighted mistakes. A logistic model could cost up to two extra units for easier auditing.</p>
- <p class="pad"><b>${P.name} at ${fix(P.threshold)}</b> achieved a cost of ${P.cost}. Ties favor fewer misses and then the cutoff nearest 0.50.</p>
+ <section class="card"><h2>Why this policy?</h2><p>We required at least ${pct(D.floor)} recall on both validation and 5-fold out-of-fold training predictions, then minimized combined weighted mistakes. A logistic model could cost up to four extra combined units for easier auditing.</p>
+ <p class="pad"><b>${P.name} at ${fix(P.threshold)}</b> achieved a validation cost of ${P.cost} (combined dev cost ${P.dev_cost}). Ties favor fewer misses and then the cutoff nearest 0.50.</p>
  <h3 class="pad">If the cost of a miss changes</h3>
- ${table(['Miss cost','Model','Cutoff','Total cost'],D.sensitivity.map(s=>[s.miss_cost,s.name,fix(s.threshold),s.cost]),i=>D.sensitivity[i].miss_cost===D.miss_cost)}
+ ${table(['Miss cost','Model','Cutoff','Val cost'],D.sensitivity.map(s=>[s.miss_cost,s.name,fix(s.threshold),s.cost]),i=>D.sensitivity[i].miss_cost===D.miss_cost)}
  </section></div>
  <section class="card"><h2>Hyperparameter search</h2><p>Five stratified training folds · highest mean average precision per model highlighted</p>
  ${table(['Model','Settings','Train AP','CV AP','Fold SD'],D.tuning.map(s=>[s.model,s.params,fix(s.train_ap,4),fix(s.cv_ap,4),fix(s.sd,4)]),i=>D.tuning[i].chosen)}</section></div>`;

@@ -9,18 +9,22 @@ import pandas as pd
 import sklearn
 from sklearn.base import clone
 from sklearn.datasets import load_breast_cancer
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.decomposition import PCA
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (average_precision_score, roc_auc_score, roc_curve,
+from sklearn.metrics import (average_precision_score, brier_score_loss, log_loss,
+                             matthews_corrcoef, roc_auc_score, roc_curve,
                              precision_recall_curve, auc)
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.model_selection import (GridSearchCV, StratifiedKFold,
+                                     cross_val_predict, train_test_split)
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 from threadpoolctl import threadpool_limits
 
@@ -86,48 +90,71 @@ def pipeline(model, scale=True):
 
 def candidates():
     """All search spaces are fixed before evaluating the holdout."""
+    alphas = [0.03, 0.1, 0.3, 1.0, 2.0, 3.0, 10.0, 30.0, 100.0, 200.0]
     return {
         "Majority": (pipeline(DummyClassifier(strategy="most_frequent"), False), {}),
         "Logistic": (pipeline(LogisticRegression(max_iter=3000)),
-                     {"model__C": [.001, .01, .1, 1., 10., 100.]}),
+                     {"model__alpha": alphas}),
         "Balanced logistic": (pipeline(LogisticRegression(class_weight="balanced", max_iter=3000)),
-                              {"model__C": [.001, .01, .1, 1., 10., 100.]}),
-        "KNN": (pipeline(KNeighborsClassifier()), {"model__n_neighbors": [3, 5, 9, 15, 25]}),
+                              {"model__alpha": alphas}),
+        "ElasticNet logistic": (pipeline(LogisticRegression(solver="saga", max_iter=5000,
+                                                            random_state=SEED)),
+                                {"model__alpha": [0.1, 0.3, 1.0, 3.0, 10.0],
+                                 "model__l1_ratio": [0.2, 0.5, 0.8]}),
+        "KNN": (pipeline(KNeighborsClassifier()),
+                {"model__n_neighbors": [3, 5, 9, 15, 25],
+                 "model__weights": ["uniform", "distance"]}),
         "Decision tree": (pipeline(DecisionTreeClassifier(random_state=SEED), False),
                           {"model__max_depth": [1, 2, 3, 5, None],
                            "model__min_samples_leaf": [1, 5]}),
         "Gaussian NB": (pipeline(GaussianNB()), {}),
+        "RBF SVM": (pipeline(CalibratedClassifierCV(SVC(kernel="rbf", random_state=SEED),
+                                                    method="sigmoid", cv=5)),
+                    {"model__estimator__C": [0.1, 1.0, 10.0, 30.0],
+                     "model__estimator__gamma": ["scale", 0.01, 0.05]}),
         "Random forest": (pipeline(RandomForestClassifier(n_estimators=150, random_state=SEED,
                                                            n_jobs=1), False),
-                          {"model__max_depth": [3, 6, None], "model__min_samples_leaf": [1, 3]})
+                          {"model__max_depth": [3, 6, None],
+                           "model__min_samples_leaf": [1, 3],
+                           "model__max_features": ["sqrt", 0.3]}),
+        "Gradient boosting": (pipeline(GradientBoostingClassifier(random_state=SEED), False),
+                              {"model__n_estimators": [100, 200],
+                               "model__learning_rate": [0.05, 0.1],
+                               "model__max_depth": [2, 3]}),
     }
 
 
-def metrics(y, score, t):
+def metrics(y, score, t, miss_cost=MISS_COST):
     """Positive means a priority flag. Zero precision if no flags are issued."""
     pos, flag = np.asarray(y) == 1, np.asarray(score) >= t
     tn = int((~pos & ~flag).sum())
     fp = int((~pos & flag).sum())
     fn = int((pos & ~flag).sum())
     tp = int((pos & flag).sum())
+    mcc = float(matthews_corrcoef(pos, flag)) if (len(np.unique(flag)) > 1 and len(np.unique(pos)) > 1) else 0.0
     return dict(t=float(t), tn=tn, fp=fp, fn=fn, tp=tp, flags=tp+fp,
-                cost=MISS_COST*fn+fp, accuracy=(tp+tn)/len(y),
+                cost=miss_cost*fn+fp, accuracy=(tp+tn)/len(y),
                 precision=tp/max(tp+fp,1), recall=tp/max(tp+fn,1),
-                f1=2*tp/max(2*tp+fp+fn,1), specificity=tn/max(tn+fp,1))
+                f1=2*tp/max(2*tp+fp+fn,1), specificity=tn/max(tn+fp,1), mcc=mcc)
 
 
 def ranking(y, score):
     precision, recall, _ = precision_recall_curve(y, score)
     return dict(roc=float(roc_auc_score(y, score)), ap=float(average_precision_score(y, score)),
-                pr_auc=float(auc(recall, precision)))
+                pr_auc=float(auc(recall, precision)),
+                brier=float(brier_score_loss(y, score)),
+                log_loss=float(log_loss(y, np.clip(score, 1e-15, 1 - 1e-15), labels=[0, 1])))
 
 
 def evaluate_candidates(train, val):
     X, y = train
     V, z = val
+    pos_train = int((np.asarray(y) == 1).sum())
+    pos_val = int((np.asarray(z) == 1).sum())
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
     fitted, results, tuning = {}, {}, []
     for name, (pipe, grid) in candidates().items():
+        best_params = {}
         if grid:
             search = GridSearchCV(pipe, grid, scoring="average_precision", cv=cv,
                                   return_train_score=True, refit=False, error_score="raise")
@@ -137,7 +164,10 @@ def evaluate_candidates(train, val):
                 tuning.append(dict(model=name, params=str(params).replace("model__", ""),
                                    train_ap=r["mean_train_score"][i], cv_ap=r["mean_test_score"][i],
                                    sd=r["std_test_score"][i], chosen=i == search.best_index_))
-            pipe.set_params(**search.best_params_)
+            best_params = dict(search.best_params_)
+            pipe.set_params(**best_params)
+        # Compute 5-fold out-of-fold predictions strictly on train to stabilize threshold choice.
+        oof_scores = cross_val_predict(clone(pipe), X, y, cv=cv, method="predict_proba")[:, 1]
         # Time final refits separately from CV. Repeated fits use identical training data.
         timings = []
         for _ in range(3):
@@ -152,8 +182,20 @@ def evaluate_candidates(train, val):
             start = perf_counter()
             model.predict_proba(V)
             times.append(1000*(perf_counter()-start))
+        sweep = []
+        for t in GRID:
+            row = metrics(z, scores, t)
+            oof = metrics(y, oof_scores, t)
+            row.update(
+                oof_tn=oof["tn"], oof_fp=oof["fp"], oof_fn=oof["fn"], oof_tp=oof["tp"],
+                oof_recall=oof["recall"], oof_cost=oof["cost"],
+                dev_recall=(row["tp"] + oof["tp"]) / (pos_val + pos_train),
+                dev_cost=row["cost"] + oof["cost"],
+            )
+            sweep.append(row)
         results[name] = dict(**ranking(z, scores), fit_ms=float(np.median(timings)),
-                             batch_ms=float(np.median(times)), grid=[metrics(z,scores,t) for t in GRID])
+                             batch_ms=float(np.median(times)), best_params=best_params,
+                             grid=sweep)
     # A controlled ablation, not an additional candidate in the selection rule.
     raw = clone(fitted["KNN"]).set_params(scale="passthrough").fit(X,y)
     scores = raw.predict_proba(V)[:,1]
@@ -162,19 +204,28 @@ def evaluate_candidates(train, val):
 
 
 def select(results, miss_cost=MISS_COST):
-    """Meet recall first, then minimize cost. Give linear models a small simplicity margin."""
-    options = []
+    """Meet recall on both validation and OOF train folds, then minimize combined dev cost.
+    Give linear logistic models a small simplicity margin for auditability."""
+    both, val_only = [], []
     for name, result in results.items():
         for row in result["grid"]:
             if row["recall"] >= FLOOR:
-                loss = row["fp"] + miss_cost*row["fn"]
-                options.append((loss,row["fn"],abs(round(row["t"]*100)-50),name,row["t"]))
+                val_loss = row["fp"] + miss_cost * row["fn"]
+                dev_fn = row["fn"] + row["oof_fn"]
+                dev_fp = row["fp"] + row["oof_fp"]
+                dev_loss = dev_fp + miss_cost * dev_fn
+                entry = (dev_loss, dev_fn, abs(round(row["t"]*100)-50), name, row["t"], val_loss)
+                val_only.append(entry)
+                if row["oof_recall"] >= FLOOR:
+                    both.append(entry)
+    options = both or val_only
     if not options:
         raise ValueError("Recall target infeasible. Revisit the validation policy.")
     best = min(options)
-    simple = [v for v in options if "logistic" in v[3].lower() and v[0] <= best[0]+TOLERANCE]
-    loss, _, _, name, threshold = min(simple or options)
-    return dict(name=name, threshold=threshold, cost=loss, minimum=best[0], cheapest=best[3])
+    simple = [v for v in options if "logistic" in v[3].lower() and v[0] <= best[0] + TOLERANCE * 2]
+    dev_loss, _, _, name, threshold, val_loss = min(simple or options)
+    return dict(name=name, threshold=threshold, cost=val_loss, dev_cost=dev_loss,
+                minimum=best[0], cheapest=best[3])
 
 
 def export_linear(model, X, y, threshold):

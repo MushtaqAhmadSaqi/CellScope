@@ -1,6 +1,7 @@
 """Run with python -m unittest discover -s tests -v from the project root."""
 import unittest
 import json
+import math
 import numpy as np
 import pandas as pd
 from train import get_splits, OUT, ROOT, select, metrics, candidates
@@ -27,11 +28,26 @@ class ProjectTests(unittest.TestCase):
 
     def test_scores_against_sklearn(self):
         X,y = self.splits[0]
-        clf = candidates()["Logistic"][0].set_params(model__C=1.).fit(X,y)
+        name = self.r["policy"]["name"]
+        params = self.r["models"][name]["best_params"]
+        clf = candidates()[name][0].set_params(**params).fit(X,y)
         examples = pd.DataFrame(MODEL["examples"],columns=X.columns)
         np.testing.assert_allclose([predict(row)[0] for row in MODEL["examples"]],
                                    clf.predict_proba(examples)[:,1], atol=1e-7)
         self.assertEqual([predict(row)[1] for row in MODEL["examples"]],[False,False,True])
+
+    def test_new_models_and_metrics(self):
+        expected = {"ElasticNet logistic", "RBF SVM", "Gradient boosting"}
+        self.assertTrue(expected.issubset(self.r["models"].keys()))
+        self.assertEqual(len(self.r["models"]), 10)
+        for m in self.r["models"].values():
+            self.assertTrue(math.isfinite(m["brier"]) and 0.0 <= m["brier"] <= 1.0)
+            self.assertTrue(math.isfinite(m["log_loss"]) and m["log_loss"] >= 0.0)
+            self.assertTrue(math.isfinite(m["grid"][49]["mcc"]) and -1.0 <= m["grid"][49]["mcc"] <= 1.0)
+        f = self.r["final"]
+        self.assertTrue(math.isfinite(f["brier"]) and 0.0 <= f["brier"] <= 1.0)
+        self.assertTrue(math.isfinite(f["log_loss"]) and f["log_loss"] >= 0.0)
+        self.assertTrue(math.isfinite(f["mcc"]) and -1.0 <= f["mcc"] <= 1.0)
 
     def test_bad_inputs(self):
         for row in [[], [float("nan")]*30, [-1.]*30, [1e12]*30]:
