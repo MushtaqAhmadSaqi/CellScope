@@ -1,0 +1,250 @@
+"""AIC 354 | CellScope. Run from any folder with python train.py."""
+from pathlib import Path
+from time import perf_counter
+import json
+import platform
+
+import numpy as np
+import pandas as pd
+import sklearn
+from sklearn.base import clone
+from sklearn.datasets import load_breast_cancer
+from sklearn.decomposition import PCA
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (average_precision_score, roc_auc_score, roc_curve,
+                             precision_recall_curve, auc)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
+from threadpoolctl import threadpool_limits
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "outputs"
+SEED = 42
+MISS_COST = 5   # assumed relative workload units for the classroom exercise
+GRID = np.arange(1, 100) / 100
+FLOOR = 0.95    # desired validation recall
+TOLERANCE = 2   # allow two additional cost units for an auditable linear rule
+
+
+def get_splits():
+    """Use scikit-learn's public, ID-free copy. Never place diagnosis in X."""
+    data = load_breast_cancer(as_frame=True)
+    X = data.data.copy()
+    y = (data.target == list(data.target_names).index("malignant")).astype(int)
+    # Stop for inspection if there is a risk of identical examples crossing splits.
+    if X.duplicated().any() or np.isinf(X.values).any() or (X < 0).any().any():
+        raise ValueError("Audit duplicate, infinite or negative feature values before splitting.")
+    dev, test = train_test_split(X.index, test_size=.2, stratify=y, random_state=SEED)
+    train, val = train_test_split(dev, test_size=.25, stratify=y.loc[dev], random_state=SEED)
+    return [(X.loc[idx], y.loc[idx]) for idx in (train, val, test)]
+
+
+def explore(X, y):
+    """Fit EDA statistics and PCA on training records alone."""
+    stats = X.describe().T
+    stats["missing"] = X.isna().sum()
+    stats["dtype"] = X.dtypes.astype(str)
+    q1, q3 = stats["25%"], stats["75%"]
+    width = 1.5 * (q3 - q1)
+    flags = (X < q1 - width) | (X > q3 + width)
+    stats["iqr_flags"] = flags.sum()
+    stats["benign_median"] = X[y == 0].median()
+    stats["malignant_median"] = X[y == 1].median()
+    corr = X.corr()
+    pairs = corr.where(np.triu(np.ones(corr.shape), 1).astype(bool)).stack()
+    pairs = pairs.sort_values(ascending=False, key=abs)
+    Z = StandardScaler().fit_transform(SimpleImputer(strategy="median").fit_transform(X))
+    pca = PCA(svd_solver="full")
+    xy = pca.fit_transform(Z)[:, :2]
+    # Bin observations for the visualization. No individual measurements leave Python.
+    a, b = [np.linspace(v.min()-.01, v.max()+.01, 32) for v in xy.T]
+    bins = []
+    for label in (0, 1):
+        counts = np.histogram2d(*xy[y == label].T, bins=[a, b])[0]
+        for i, j in zip(*np.nonzero(counts)):
+            bins.append([float((a[i]+a[i+1])/2), float((b[j]+b[j+1])/2),
+                         label, int(counts[i, j])])
+    info = dict(variance=pca.explained_variance_ratio_.tolist(), bins=bins,
+                outliers=int(flags.any(axis=1).sum()), cells=int(flags.sum().sum()),
+                missing=int(X.isna().sum().sum()), correlated=int((pairs.abs() >= .9).sum()),
+                pairs=[[i,j,v] for (i,j),v in pairs.head(8).items()])
+    return stats, corr, info
+
+
+def pipeline(model, scale=True):
+    return Pipeline([("impute", SimpleImputer(strategy="median")),
+                     ("scale", StandardScaler() if scale else "passthrough"),
+                     ("model", model)])
+
+
+def candidates():
+    """All search spaces are fixed before evaluating the holdout."""
+    return {
+        "Majority": (pipeline(DummyClassifier(strategy="most_frequent"), False), {}),
+        "Logistic": (pipeline(LogisticRegression(max_iter=3000)),
+                     {"model__C": [.001, .01, .1, 1., 10., 100.]}),
+        "Balanced logistic": (pipeline(LogisticRegression(class_weight="balanced", max_iter=3000)),
+                              {"model__C": [.001, .01, .1, 1., 10., 100.]}),
+        "KNN": (pipeline(KNeighborsClassifier()), {"model__n_neighbors": [3, 5, 9, 15, 25]}),
+        "Decision tree": (pipeline(DecisionTreeClassifier(random_state=SEED), False),
+                          {"model__max_depth": [1, 2, 3, 5, None],
+                           "model__min_samples_leaf": [1, 5]}),
+        "Gaussian NB": (pipeline(GaussianNB()), {}),
+        "Random forest": (pipeline(RandomForestClassifier(n_estimators=150, random_state=SEED,
+                                                           n_jobs=1), False),
+                          {"model__max_depth": [3, 6, None], "model__min_samples_leaf": [1, 3]})
+    }
+
+
+def metrics(y, score, t):
+    """Positive means a priority flag. Zero precision if no flags are issued."""
+    pos, flag = np.asarray(y) == 1, np.asarray(score) >= t
+    tn = int((~pos & ~flag).sum())
+    fp = int((~pos & flag).sum())
+    fn = int((pos & ~flag).sum())
+    tp = int((pos & flag).sum())
+    return dict(t=float(t), tn=tn, fp=fp, fn=fn, tp=tp, flags=tp+fp,
+                cost=MISS_COST*fn+fp, accuracy=(tp+tn)/len(y),
+                precision=tp/max(tp+fp,1), recall=tp/max(tp+fn,1),
+                f1=2*tp/max(2*tp+fp+fn,1), specificity=tn/max(tn+fp,1))
+
+
+def ranking(y, score):
+    precision, recall, _ = precision_recall_curve(y, score)
+    return dict(roc=float(roc_auc_score(y, score)), ap=float(average_precision_score(y, score)),
+                pr_auc=float(auc(recall, precision)))
+
+
+def evaluate_candidates(train, val):
+    X, y = train
+    V, z = val
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+    fitted, results, tuning = {}, {}, []
+    for name, (pipe, grid) in candidates().items():
+        if grid:
+            search = GridSearchCV(pipe, grid, scoring="average_precision", cv=cv,
+                                  return_train_score=True, refit=False, error_score="raise")
+            search.fit(X, y)
+            r = search.cv_results_
+            for i, params in enumerate(r["params"]):
+                tuning.append(dict(model=name, params=str(params).replace("model__", ""),
+                                   train_ap=r["mean_train_score"][i], cv_ap=r["mean_test_score"][i],
+                                   sd=r["std_test_score"][i], chosen=i == search.best_index_))
+            pipe.set_params(**search.best_params_)
+        # Time final refits separately from CV. Repeated fits use identical training data.
+        timings = []
+        for _ in range(3):
+            model = clone(pipe)
+            start = perf_counter()
+            model.fit(X, y)
+            timings.append(1000*(perf_counter()-start))
+        fitted[name] = model
+        scores = model.predict_proba(V)[:, 1]
+        times = []
+        for _ in range(15):
+            start = perf_counter()
+            model.predict_proba(V)
+            times.append(1000*(perf_counter()-start))
+        results[name] = dict(**ranking(z, scores), fit_ms=float(np.median(timings)),
+                             batch_ms=float(np.median(times)), grid=[metrics(z,scores,t) for t in GRID])
+    # A controlled ablation, not an additional candidate in the selection rule.
+    raw = clone(fitted["KNN"]).set_params(scale="passthrough").fit(X,y)
+    scores = raw.predict_proba(V)[:,1]
+    ablation = dict(**metrics(z,scores,.5), **ranking(z,scores))
+    return fitted, results, pd.DataFrame(tuning), ablation
+
+
+def select(results, miss_cost=MISS_COST):
+    """Meet recall first, then minimize cost. Give linear models a small simplicity margin."""
+    options = []
+    for name, result in results.items():
+        for row in result["grid"]:
+            if row["recall"] >= FLOOR:
+                loss = row["fp"] + miss_cost*row["fn"]
+                options.append((loss,row["fn"],abs(round(row["t"]*100)-50),name,row["t"]))
+    if not options:
+        raise ValueError("Recall target infeasible. Revisit the validation policy.")
+    best = min(options)
+    simple = [v for v in options if "logistic" in v[3].lower() and v[0] <= best[0]+TOLERANCE]
+    loss, _, _, name, threshold = min(simple or options)
+    return dict(name=name, threshold=threshold, cost=loss, minimum=best[0], cheapest=best[3])
+
+
+def export_linear(model, X, y, threshold):
+    """Portable model parameters for the offline JavaScript and Python demos."""
+    scaler, clf = model["scale"], model["model"]
+    if not isinstance(clf, LogisticRegression):
+        raise TypeError("The offline simulator supports logistic models only.")
+    # Synthesize profiles using class-level means, never individual examples.
+    low, high = (X[y == c].mean().values for c in (0,1))
+    logits = model.decision_function(pd.DataFrame([low, high], columns=X.columns))
+    w = (np.log(threshold/(1-threshold)) - logits[0]) / (logits[1]-logits[0])
+    near = low + (w-.005)*(high-low)
+    return dict(features=X.columns.tolist(), threshold=threshold,
+                mean=scaler.mean_.tolist(), scale=scaler.scale_.tolist(),
+                coef=clf.coef_[0].tolist(), intercept=float(clf.intercept_[0]),
+                minimum=X.min().tolist(), maximum=X.max().tolist(),
+                examples=[p.round(7).tolist() for p in [low,near,high]])
+
+
+def wilson(x, n, z=1.96):
+    center = (x+z*z/2)/(n+z*z)
+    delta = z*np.sqrt(x*(n-x)/n+z*z/4)/(n+z*z)
+    return [float(center-delta), float(center+delta)]
+
+
+def run():
+    OUT.mkdir(exist_ok=True)
+    train, val, test = get_splits()
+    X, y = train
+    stats, corr, eda = explore(X, y)
+    models, results, tuning, raw = evaluate_candidates(train, val)
+    policy = select(results)
+    model = models[policy["name"]]
+    t = policy["threshold"]
+    linear = export_linear(model, X, y, t)
+    sensitivity = [{**select(results,c), "miss_cost":c} for c in (1,2,5,10,20)]
+    # No further model fitting or threshold changes. Test scores are computed once.
+    T, truth = test
+    scores = model.predict_proba(T)[:,1]
+    final = {**metrics(truth, scores, t), **ranking(truth,scores)}
+    final["interval"] = wilson(final["tp"], final["tp"]+final["fn"])
+    fpr, tpr, _ = roc_curve(truth,scores)
+    precision, recall, _ = precision_recall_curve(truth,scores)
+    curves = dict(roc=list(zip(fpr,tpr)), pr=list(zip(recall,precision)))
+    split = [dict(n=len(z), positive=int(z.sum()), negative=int((z==0).sum()),
+                  missing=int(A.isna().sum().sum())) for A,z in (train,val,test)]
+    report = dict(policy=policy, final=final, split=split, eda=eda, raw=raw, curves=curves,
+                  sensitivity=sensitivity, models=results, linear=linear,
+                  tuning=tuning.to_dict("records"), seed=SEED, miss_cost=MISS_COST, floor=FLOOR,
+                  versions=dict(python=platform.python_version(), sklearn=sklearn.__version__,
+                                numpy=np.__version__, pandas=pd.__version__))
+    for filename, data in [("results",report),("model",linear)]:
+        (OUT / (filename+".json")).write_text(json.dumps(data, indent=2, allow_nan=False),
+                                               encoding="utf-8")
+    stats.to_csv(OUT/"feature_audit.csv")
+    corr.to_csv(OUT/"correlation.csv")
+    tuning.to_csv(OUT/"tuning.csv", index=False)
+    pd.DataFrame([dict(model=k, **row, **{a:b for a,b in r.items() if a!="grid"})
+                  for k,r in results.items() for row in r["grid"]]).to_csv(
+                      OUT/"validation.csv", index=False)
+    pd.DataFrame([final]).to_csv(OUT/"test.csv", index=False)
+    pd.DataFrame(dict(feature=X.columns,coefficient=linear["coef"])).sort_values(
+        "coefficient",key=abs,ascending=False).to_csv(OUT/"coefficients.csv",index=False)
+    from build_gui import build
+    build(report)
+    print("Locked validation policy",policy)
+    print("Held-out test",final)
+    return report
+
+
+if __name__ == "__main__":
+    with threadpool_limits(limits=1):
+        run()
