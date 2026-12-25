@@ -23,6 +23,8 @@ class ProjectTests(unittest.TestCase):
 
     def test_scale_fitted_on_train(self):
         X,y = self.splits[0]
+        if MODEL.get("transform") == "log1p":
+            X = np.log1p(X)
         np.testing.assert_allclose(X.mean(), MODEL["mean"])
         np.testing.assert_allclose(X.std(ddof=0), MODEL["scale"])
 
@@ -37,9 +39,13 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual([predict(row)[1] for row in MODEL["examples"]],[False,False,True])
 
     def test_new_models_and_metrics(self):
-        expected = {"ElasticNet logistic", "RBF SVM", "Gradient boosting"}
+        expected = {
+            "ElasticNet logistic", "RBF SVM", "Gradient boosting",
+            "Log-logistic", "Log-balanced logistic", "MLP neural net", "Soft voting",
+        }
         self.assertTrue(expected.issubset(self.r["models"].keys()))
-        self.assertEqual(len(self.r["models"]), 10)
+        self.assertEqual(len(self.r["models"]), 14)
+        self.assertEqual(len(self.r["eda"]["feature_summary"]), 30)
         for m in self.r["models"].values():
             self.assertTrue(math.isfinite(m["brier"]) and 0.0 <= m["brier"] <= 1.0)
             self.assertTrue(math.isfinite(m["log_loss"]) and m["log_loss"] >= 0.0)

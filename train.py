@@ -12,7 +12,8 @@ from sklearn.datasets import load_breast_cancer
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.decomposition import PCA
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import (ExtraTreesClassifier, GradientBoostingClassifier,
+                              RandomForestClassifier, VotingClassifier)
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (average_precision_score, brier_score_loss, log_loss,
@@ -22,8 +23,9 @@ from sklearn.model_selection import (GridSearchCV, StratifiedKFold,
                                      cross_val_predict, train_test_split)
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer, PowerTransformer, StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 from threadpoolctl import threadpool_limits
@@ -75,10 +77,22 @@ def explore(X, y):
         for i, j in zip(*np.nonzero(counts)):
             bins.append([float((a[i]+a[i+1])/2), float((b[j]+b[j+1])/2),
                          label, int(counts[i, j])])
+    feature_summary = [
+        dict(
+            feature=f,
+            min=float(stats.loc[f, "min"]),
+            max=float(stats.loc[f, "max"]),
+            benign_median=float(stats.loc[f, "benign_median"]),
+            malignant_median=float(stats.loc[f, "malignant_median"]),
+            iqr_flags=int(stats.loc[f, "iqr_flags"]),
+        )
+        for f in X.columns
+    ]
     info = dict(variance=pca.explained_variance_ratio_.tolist(), bins=bins,
                 outliers=int(flags.any(axis=1).sum()), cells=int(flags.sum().sum()),
                 missing=int(X.isna().sum().sum()), correlated=int((pairs.abs() >= .9).sum()),
-                pairs=[[i,j,v] for (i,j),v in pairs.head(8).items()])
+                pairs=[[i,j,v] for (i,j),v in pairs.head(8).items()],
+                feature_summary=feature_summary)
     return stats, corr, info
 
 
@@ -88,16 +102,28 @@ def pipeline(model, scale=True):
                      ("model", model)])
 
 
+def log_pipeline(model):
+    return Pipeline([("impute", SimpleImputer(strategy="median")),
+                     ("log", FunctionTransformer(np.log1p, validate=False)),
+                     ("scale", StandardScaler()),
+                     ("model", model)])
+
+
 def candidates():
     """All search spaces are fixed before evaluating the holdout."""
     alphas = [0.03, 0.1, 0.3, 1.0, 2.0, 3.0, 10.0, 30.0, 100.0, 200.0]
+    log_alphas = [0.1, 0.3, 1.0, 2.0, 3.0, 5.0, 10.0]
     return {
         "Majority": (pipeline(DummyClassifier(strategy="most_frequent"), False), {}),
         "Logistic": (pipeline(LogisticRegression(max_iter=3000)),
                      {"model__alpha": alphas}),
         "Balanced logistic": (pipeline(LogisticRegression(class_weight="balanced", max_iter=3000)),
                               {"model__alpha": alphas}),
-        "ElasticNet logistic": (pipeline(LogisticRegression(solver="saga", max_iter=5000,
+        "Log-logistic": (log_pipeline(LogisticRegression(max_iter=3000)),
+                         {"model__alpha": log_alphas}),
+        "Log-balanced logistic": (log_pipeline(LogisticRegression(class_weight="balanced", max_iter=3000)),
+                                  {"model__alpha": log_alphas}),
+        "ElasticNet logistic": (pipeline(LogisticRegression(solver="saga", max_iter=3000, tol=1e-3,
                                                             random_state=SEED)),
                                 {"model__alpha": [0.1, 0.3, 1.0, 3.0, 10.0],
                                  "model__l1_ratio": [0.2, 0.5, 0.8]}),
@@ -108,10 +134,12 @@ def candidates():
                           {"model__max_depth": [1, 2, 3, 5, None],
                            "model__min_samples_leaf": [1, 5]}),
         "Gaussian NB": (pipeline(GaussianNB()), {}),
-        "RBF SVM": (pipeline(CalibratedClassifierCV(SVC(kernel="rbf", random_state=SEED),
-                                                    method="sigmoid", cv=5)),
-                    {"model__estimator__C": [0.1, 1.0, 10.0, 30.0],
-                     "model__estimator__gamma": ["scale", 0.01, 0.05]}),
+        "RBF SVM": (Pipeline([("impute", SimpleImputer(strategy="median")),
+                              ("scale", PowerTransformer(method="yeo-johnson")),
+                              ("model", CalibratedClassifierCV(SVC(kernel="rbf", random_state=SEED),
+                                                               method="sigmoid", cv=5))]),
+                    {"model__estimator__C": [1.0, 5.0, 10.0, 20.0],
+                     "model__estimator__gamma": ["scale", 0.01, 0.03]}),
         "Random forest": (pipeline(RandomForestClassifier(n_estimators=150, random_state=SEED,
                                                            n_jobs=1), False),
                           {"model__max_depth": [3, 6, None],
@@ -121,6 +149,15 @@ def candidates():
                               {"model__n_estimators": [100, 200],
                                "model__learning_rate": [0.05, 0.1],
                                "model__max_depth": [2, 3]}),
+        "MLP neural net": (pipeline(MLPClassifier(max_iter=1500, random_state=SEED)),
+                           {"model__hidden_layer_sizes": [(32,), (32, 16)],
+                            "model__alpha": [0.1, 1.0]}),
+        "Soft voting": (pipeline(VotingClassifier([
+            ("log", LogisticRegression(alpha=2.0, max_iter=3000)),
+            ("svm", CalibratedClassifierCV(SVC(kernel="rbf", C=5.0, gamma=0.01, random_state=SEED),
+                                           method="sigmoid", cv=5)),
+            ("et", ExtraTreesClassifier(n_estimators=200, random_state=SEED, n_jobs=1)),
+        ], voting="soft", weights=[2, 2, 1])), {}),
     }
 
 
@@ -233,16 +270,25 @@ def export_linear(model, X, y, threshold):
     scaler, clf = model["scale"], model["model"]
     if not isinstance(clf, LogisticRegression):
         raise TypeError("The offline simulator supports logistic models only.")
+    transform = "log1p" if "log" in model.named_steps else "none"
     # Synthesize profiles using class-level means, never individual examples.
-    low, high = (X[y == c].mean().values for c in (0,1))
-    logits = model.decision_function(pd.DataFrame([low, high], columns=X.columns))
-    w = (np.log(threshold/(1-threshold)) - logits[0]) / (logits[1]-logits[0])
-    near = low + (w-.005)*(high-low)
-    return dict(features=X.columns.tolist(), threshold=threshold,
+    low, high = (X[y == c].mean().values for c in (0, 1))
+    target_prob = max(0.01, threshold - 0.015)
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = (lo + hi) / 2.0
+        p = low + mid * (high - low)
+        prob = model.predict_proba(pd.DataFrame([p], columns=X.columns))[0, 1]
+        if prob < target_prob:
+            lo = mid
+        else:
+            hi = mid
+    near = low + ((lo + hi) / 2.0) * (high - low)
+    return dict(features=X.columns.tolist(), threshold=threshold, transform=transform,
                 mean=scaler.mean_.tolist(), scale=scaler.scale_.tolist(),
                 coef=clf.coef_[0].tolist(), intercept=float(clf.intercept_[0]),
                 minimum=X.min().tolist(), maximum=X.max().tolist(),
-                examples=[p.round(7).tolist() for p in [low,near,high]])
+                examples=[p.round(7).tolist() for p in [low, near, high]])
 
 
 def wilson(x, n, z=1.96):
